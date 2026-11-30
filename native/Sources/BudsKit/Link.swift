@@ -51,6 +51,42 @@ public nonisolated func hasDuplicateBudsName(_ devices: [ConnectedBudsDevice], f
   devices.filter { $0.name.caseInsensitiveCompare(device.name) == .orderedSame }.count > 1
 }
 
+/// Tracks concurrent callers waiting for Bluetooth power initialization without colliding with GATT connection steps.
+@MainActor
+final class PowerWaiterQueue {
+  private var waiters: [(id: Int, continuation: CheckedContinuation<Void, Error>)] = []
+  private var nextID = 0
+
+  var count: Int { waiters.count }
+
+  func wait(timeout: Double = 5) async throws {
+    nextID += 1
+    let id = nextID
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+      waiters.append((id: id, continuation: continuation))
+      DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+        MainActor.assumeIsolated {
+          self?.failWaiter(id: id, error: GATTError.timedOut("Bluetooth"))
+        }
+      }
+    }
+  }
+
+  func resolveAll(_ result: Result<Void, Error>) {
+    let current = waiters
+    waiters = []
+    for waiter in current {
+      waiter.continuation.resume(with: result)
+    }
+  }
+
+  private func failWaiter(id: Int, error: Error) {
+    guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+    let waiter = waiters.remove(at: index)
+    waiter.continuation.resume(throwing: error)
+  }
+}
+
 /// The earbuds' control channel over GATT, attached to the classic connection macOS already has open
 /// (bluetoothd reports `transport: classic`). RFCOMM channel 15 stays free for the website.
 /// Same frames as RFCOMM: commands go to `0100079A`, replies and pushes arrive on `0200079A`.
@@ -70,7 +106,6 @@ final class GATTLink: NSObject {
   static let notifyID = CBUUID(string: "0200079A-D102-11E1-9B23-00025B00A5A5")
 
   private enum Step: String {
-    case power = "Bluetooth"
     case connect = "connecting"
     case services = "services"
     case characteristics = "characteristics"
@@ -85,6 +120,7 @@ final class GATTLink: NSObject {
   private var step: CheckedContinuation<Void, Error>?
   private var waiting: Step?
   private var stepAttempt = 0
+  private let powerQueue = PowerWaiterQueue()
 
   var activePeripheralID: UUID? { peripheral?.identifier }
 
@@ -96,7 +132,7 @@ final class GATTLink: NSObject {
     case .unauthorized: throw GATTError.unauthorized
     case .poweredOff, .unsupported: throw GATTError.poweredOff
     default:
-      try await wait(for: .power, timeout: 5) {}
+      try await powerQueue.wait(timeout: 5)
       return central
     }
   }
@@ -229,9 +265,14 @@ extension GATTLink: CBCentralManagerDelegate, CBPeripheralDelegate {
     let state = central.state
     MainActor.assumeIsolated {
       switch state {
-      case .poweredOn: finish(.power, .success(()))
-      case .unauthorized: finish(nil, .failure(GATTError.unauthorized))
-      case .poweredOff, .unsupported: finish(nil, .failure(GATTError.poweredOff))
+      case .poweredOn:
+        powerQueue.resolveAll(.success(()))
+      case .unauthorized:
+        powerQueue.resolveAll(.failure(GATTError.unauthorized))
+        finish(nil, .failure(GATTError.unauthorized))
+      case .poweredOff, .unsupported:
+        powerQueue.resolveAll(.failure(GATTError.poweredOff))
+        finish(nil, .failure(GATTError.poweredOff))
       default: break
       }
     }
@@ -381,14 +422,20 @@ final class RFCOMMLink: NSObject {
 }
 
 /// Matches the connected earbuds' Bluetooth output device: prefers an unambiguous exact name match,
-/// and falls back to a `"OnePlus Buds"` substring match only when unambiguous (exactly one match).
+/// and optionally falls back to a `"OnePlus Buds"` substring match only when unambiguous (exactly one match).
 /// If multiple outputs share the exact same name, returns `nil` rather than controlling the wrong pair.
-public nonisolated func matchBudsOutput<T>(_ outputs: [T], named target: String?, name: (T) -> String) -> T? {
+public nonisolated func matchBudsOutput<T>(
+  _ outputs: [T],
+  named target: String?,
+  allowFallback: Bool = true,
+  name: (T) -> String
+) -> T? {
   if let target {
     let exact = outputs.filter { name($0) == target }
     if exact.count == 1 { return exact.first }
     if exact.count > 1 { return nil }
   }
+  guard allowFallback else { return nil }
   let fallback = outputs.filter { name($0).localizedCaseInsensitiveContains("OnePlus Buds") }
   return fallback.count == 1 ? fallback.first : nil
 }

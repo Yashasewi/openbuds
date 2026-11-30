@@ -314,7 +314,11 @@ struct ConnectCardView: View {
         }
       }
 
-      if let buds = audio.buds(named: connectedName), audio.current != buds || switchedAudio {
+      let allowFallback = session.availableDevices.count <= 1
+      if !session.isActiveNameDuplicate,
+         let buds = audio.buds(named: connectedName, allowFallback: allowFallback),
+         audio.current != buds || switchedAudio
+      {
         HStack(spacing: 8) {
           if audio.current == buds {
             Label("Playing on \(buds.name)", systemImage: "checkmark.circle.fill")

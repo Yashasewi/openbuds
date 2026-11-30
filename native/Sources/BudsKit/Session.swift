@@ -185,6 +185,7 @@ public final class BudsSession {
   @ObservationIgnored private var lockWaiters: [CheckedContinuation<Void, Never>] = []
   @ObservationIgnored private var userDisconnected = false
   @ObservationIgnored private var connecting = false
+  @ObservationIgnored private var connectionGeneration = 0
   @ObservationIgnored private var batteryTimer: DispatchWorkItem?
   @ObservationIgnored private var retryTimer: DispatchWorkItem?
   @ObservationIgnored private var subscribed: [UInt8] = []
@@ -318,11 +319,27 @@ public final class BudsSession {
   /// Connects directly to a specific connected peripheral UUID, cleanly switching if another pair is active.
   public func selectDevice(_ id: UUID) async {
     if isConnected, activeDeviceID == id { return }
+    let generation = beginDeviceSwitch(to: id)
+    defer {
+      if connectionGeneration == generation {
+        switchingDevice = false
+      }
+    }
+    await attempt(retrying: false, explicitID: id, userInitiated: true, supersedingGeneration: generation)
+  }
+
+  /// Supersedes any in-flight connect, `refresh()`, `subscribeEvents()`, or delayed battery read
+  /// and tears down an active session so the replacement attempt can take ownership immediately.
+  @discardableResult
+  func beginDeviceSwitch(to id: UUID) -> Int {
     setPreferredDevice(id)
     userDisconnected = false
     pausedByUser = false
     retryTimer?.cancel()
-    if isConnected || connecting {
+    let hadSession = isConnected || connecting
+    connectionGeneration += 1
+    let generation = connectionGeneration
+    if hadSession {
       switchingDevice = true
       recordLastKnown()
       batteryTimer?.cancel()
@@ -333,9 +350,9 @@ public final class BudsSession {
       activeBluetoothName = nil
       resetDeviceState()
       connection = .searching
+      connecting = false
     }
-    defer { switchingDevice = false }
-    await attempt(retrying: false, explicitID: id, userInitiated: true)
+    return generation
   }
 
   /// Refreshes the list of currently connected earbuds without interrupting an active connection.
@@ -431,8 +448,21 @@ public final class BudsSession {
   }
 
   /// A retry keeps the last error on screen instead of flashing "Connecting" every few seconds.
-  private func attempt(retrying: Bool, explicitID: UUID? = nil, userInitiated: Bool = false) async {
-    guard !isConnected, !connecting, !userDisconnected else { return }
+  private func attempt(
+    retrying: Bool,
+    explicitID: UUID? = nil,
+    userInitiated: Bool = false,
+    supersedingGeneration: Int? = nil
+  ) async {
+    let generation: Int
+    if let supersedingGeneration {
+      guard connectionGeneration == supersedingGeneration, !userDisconnected else { return }
+      generation = supersedingGeneration
+    } else {
+      guard !isConnected, !connecting, !userDisconnected else { return }
+      connectionGeneration += 1
+      generation = connectionGeneration
+    }
     retryTimer?.cancel()
     refreshPairedState()
     connectionStep = .finding
@@ -458,6 +488,7 @@ public final class BudsSession {
     do {
       found = try await link.connectedDevices()
     } catch {
+      guard connectionGeneration == generation, !userDisconnected else { return }
       availableDevices = []
       connectionIssue = Self.issue(for: error)
       connection = .unavailable(error.localizedDescription)
@@ -465,6 +496,7 @@ public final class BudsSession {
       return
     }
 
+    guard connectionGeneration == generation, !userDisconnected else { return }
     availableDevices = found
     let selection = resolveBudsSelection(available: found, explicitID: explicitID, preferredID: preferredDeviceID)
 
@@ -489,13 +521,18 @@ public final class BudsSession {
       return
 
     case .connect(let picked):
-      await connectPeripheral(picked, retrying: retrying)
+      await connectPeripheral(picked, retrying: retrying, generation: generation)
     }
   }
 
-  private func connectPeripheral(_ picked: ConnectedBudsDevice, retrying: Bool) async {
+  private func connectPeripheral(_ picked: ConnectedBudsDevice, retrying: Bool, generation: Int) async {
+    guard connectionGeneration == generation else { return }
     connecting = true
-    defer { connecting = false }
+    defer {
+      if connectionGeneration == generation {
+        connecting = false
+      }
+    }
     let label = displayLabel(for: picked)
     if !retrying { connection = .connecting(label) }
     lastError = nil
@@ -503,6 +540,7 @@ public final class BudsSession {
       // GATT, not RFCOMM: channel 15 allows one program per Mac, and the website uses it.
       connectionStep = .linking
       try await link.connect(peripheralID: picked.id)
+      guard connectionGeneration == generation else { return }
       connectionStep = .reading
       activeDeviceID = picked.id
       activeBluetoothName = picked.name
@@ -513,13 +551,17 @@ public final class BudsSession {
       watcher.watchDisconnect(of: connectedClassic)
       framer = Framer()
       resetDeviceState()
-      caps = try decodeCapabilities(try await query(0x0100))
-      let model = try decodeModel(try await query(0x0103))
+      let capabilitiesReply = try await query(0x0100)
+      guard connectionGeneration == generation else { return }
+      caps = try decodeCapabilities(capabilitiesReply)
+      let modelReply = try await query(0x0103)
+      guard connectionGeneration == generation else { return }
+      let model = try decodeModel(modelReply)
       guard let known = ModelProfile.profile(for: model) else {
         // No profile, no setting changes: read the identity and show a report the owner can send us.
         // A disconnect during the reads goes to the catch below instead of showing Connected.
-        try await diagnose(model: model, bitmap: caps?.bitmap ?? [])
-        guard activeDeviceID != nil else { throw BudsError.disconnected }
+        try await diagnose(model: model, bitmap: caps?.bitmap ?? [], generation: generation)
+        guard connectionGeneration == generation, activeDeviceID != nil else { throw BudsError.disconnected }
         connectionIssue = .none
         connection = .connected(picked.name)
         return
@@ -527,9 +569,11 @@ public final class BudsSession {
       profile = known
       connectionIssue = .none
       connection = .connected(picked.name)
-      await refresh()
-      try? await subscribeEvents()
+      await refresh(generation: generation)
+      guard connectionGeneration == generation else { return }
+      try? await subscribeEvents(generation: generation)
     } catch {
+      guard connectionGeneration == generation else { return }
       link.close()
       failPending()
       activeDeviceID = nil
@@ -546,11 +590,13 @@ public final class BudsSession {
 
   /// Replies from the identity allow-list only; a failed read just leaves a gap, but a
   /// disconnect is passed up so the session doesn't claim to be connected.
-  private func diagnose(model: String, bitmap: Bytes) async throws {
+  private func diagnose(model: String, bitmap: Bytes, generation: Int) async throws {
     var info = UnsupportedInfo(productId: model, bitmap: bitmap)
-    if let p = try await optionalRead(0x0105) { info.firmware = try? decodeFirmware(p) }
-    if let p = try await optionalRead(0x0200), p.count > 2 { info.offeredEvents = Array(p[2...]) }
-    info.features = try await optionalRead(0x010D, profile.featurePayload)
+    if let p = try await optionalRead(0x0105), connectionGeneration == generation { info.firmware = try? decodeFirmware(p) }
+    if let p = try await optionalRead(0x0200), connectionGeneration == generation, p.count > 2 { info.offeredEvents = Array(p[2...]) }
+    let featureReply = try await optionalRead(0x010D, profile.featurePayload)
+    guard connectionGeneration == generation else { throw BudsError.disconnected }
+    info.features = featureReply
     firmware = info.firmware
     unsupported = info
   }
@@ -574,8 +620,10 @@ public final class BudsSession {
 
   public func disconnect() {
     recordLastKnown()
+    connectionGeneration += 1
     userDisconnected = true
     pausedByUser = true
+    switchingDevice = false
     retryTimer?.cancel()
     link.close()
     refreshPairedState()
@@ -587,6 +635,8 @@ public final class BudsSession {
   private func closed(reason: String) {
     guard isConnected || connecting else { return }
     recordLastKnown()
+    connectionGeneration += 1
+    connecting = false
     batteryTimer?.cancel()
     failPending()
     device = nil
@@ -672,31 +722,53 @@ public final class BudsSession {
   }
 
   public func refresh() async {
-    guard isConnected else { return }
-    if let p = try? await query(0x0106), (try? requireSuccess(p, 2)) != nil, let b = decodeBattery(p, status: true) { battery = b }
-    if supports(0x0105), let v = try? decodeFirmware(try await query(0x0105)) { firmware = v }
-    if supports(0x0109), let p = try? await query(0x0109), let w = decodeWearing(p) { wearing = w }
+    await refresh(generation: connectionGeneration)
+  }
+
+  private func refresh(generation: Int) async {
+    func isCurrent() -> Bool { isConnected && connectionGeneration == generation }
+    guard isCurrent() else { return }
+    if let p = try? await query(0x0106), isCurrent(), (try? requireSuccess(p, 2)) != nil, let b = decodeBattery(p, status: true) { battery = b }
+    guard isCurrent() else { return }
+    if supports(0x0105), let v = try? decodeFirmware(try await query(0x0105)), isCurrent() { firmware = v }
+    guard isCurrent() else { return }
+    if supports(0x0109), let p = try? await query(0x0109), isCurrent(), let w = decodeWearing(p) { wearing = w }
+    guard isCurrent() else { return }
     // The model's allow-list decides, not just the bitmap: e.g. no hold-cycle read on a model without one.
     if supports(0x010C) {
-      if profile.allows(0x010C, [1, 1]), let v = try? decodeNoise(try await query(0x010C, [1, 1])) { noise = v }
-      if profile.allows(0x010C, [4, 1]), let v = try? decodeSmartLevel(try await query(0x010C, [4, 1])) { smartLevel = v }
-      if profile.allows(0x010C, [2, 1]), let v = try? decodeHoldCycle(try await query(0x010C, [2, 1])) { holdCycle = v }
+      if profile.allows(0x010C, [1, 1]), let v = try? decodeNoise(try await query(0x010C, [1, 1])), isCurrent() { noise = v }
+      guard isCurrent() else { return }
+      if profile.allows(0x010C, [4, 1]), let v = try? decodeSmartLevel(try await query(0x010C, [4, 1])), isCurrent() { smartLevel = v }
+      guard isCurrent() else { return }
+      if profile.allows(0x010C, [2, 1]), let v = try? decodeHoldCycle(try await query(0x010C, [2, 1])), isCurrent() { holdCycle = v }
     }
-    if supports(0x010F), let v = try? decodeByte(try await query(0x010F)) { eq = v }
-    if supports(0x0122), let v = try? decodeCustomPresets(try await query(0x0122)) { customPresets = v }
-    if supports(0x0108), let v = try? decodeGestures(try await query(0x0108)) { gestures = v }
-    if let v = try? decodeFeatures(try await query(0x010D, profile.featurePayload)) { features = v }
-    if supports(0x0112), let v = try? decodeDevices(try await query(0x0112)) { devices = v }
-    if supports(0x0114), let v = try? decodeByte(try await query(0x0114)) { codec = v }
-    if supports(0x0124), let v = try? decodeBass(try await query(0x0124)) { bass = v }
-    if supports(0x0130), let v = try? decodeByte(try await query(0x0130)) { promptVolume = v }
-    if supports(0x0115), let p = try? await query(0x0115) { golden = decodeGolden(p) }
+    guard isCurrent() else { return }
+    if supports(0x010F), let v = try? decodeByte(try await query(0x010F)), isCurrent() { eq = v }
+    guard isCurrent() else { return }
+    if supports(0x0122), let v = try? decodeCustomPresets(try await query(0x0122)), isCurrent() { customPresets = v }
+    guard isCurrent() else { return }
+    if supports(0x0108), let v = try? decodeGestures(try await query(0x0108)), isCurrent() { gestures = v }
+    guard isCurrent() else { return }
+    if let v = try? decodeFeatures(try await query(0x010D, profile.featurePayload)), isCurrent() { features = v }
+    guard isCurrent() else { return }
+    if supports(0x0112), let v = try? decodeDevices(try await query(0x0112)), isCurrent() { devices = v }
+    guard isCurrent() else { return }
+    if supports(0x0114), let v = try? decodeByte(try await query(0x0114)), isCurrent() { codec = v }
+    guard isCurrent() else { return }
+    if supports(0x0124), let v = try? decodeBass(try await query(0x0124)), isCurrent() { bass = v }
+    guard isCurrent() else { return }
+    if supports(0x0130), let v = try? decodeByte(try await query(0x0130)), isCurrent() { promptVolume = v }
+    guard isCurrent() else { return }
+    if supports(0x0115), let p = try? await query(0x0115), isCurrent() { golden = decodeGolden(p) }
+    guard isCurrent() else { return }
     updatedAt = Date()
     recordLastKnown()
   }
 
-  private func subscribeEvents() async throws {
+  private func subscribeEvents(generation: Int) async throws {
+    guard isConnected, connectionGeneration == generation else { return }
     let p = try await query(0x0200)
+    guard isConnected, connectionGeneration == generation else { return }
     try requireSuccess(p, 2)
     guard p.count == Int(p[1]) + 2 else { return }
     var wanted: [UInt8] = [1, 2, 3]
@@ -705,6 +777,7 @@ public final class BudsSession {
     let ids = wanted.filter { p[2...].contains($0) }
     if !ids.isEmpty, supports(0x0205) {
       _ = try await query(0x0205, [UInt8(ids.count)] + ids)
+      guard isConnected, connectionGeneration == generation else { return }
       subscribed = ids
     }
   }
@@ -767,15 +840,46 @@ public final class BudsSession {
     w[.chargingCase]?.lidOpen == true || [Part.left, .right].contains { w[$0]?.inCase == true && w[$0]?.lidOpen == true }
   }
 
+  nonisolated static func shouldApplyDelayedBattery(
+    isConnected: Bool,
+    currentGeneration: Int,
+    expectedGeneration: Int,
+    activeDeviceID: UUID?,
+    expectedOwner: UUID?
+  ) -> Bool {
+    isConnected && currentGeneration == expectedGeneration && activeDeviceID == expectedOwner
+  }
+
+  @discardableResult
+  func applyDelayedBattery(_ reading: [Part: BatteryLevel], generation: Int, owner: UUID?) -> Bool {
+    guard Self.shouldApplyDelayedBattery(
+      isConnected: isConnected,
+      currentGeneration: connectionGeneration,
+      expectedGeneration: generation,
+      activeDeviceID: activeDeviceID,
+      expectedOwner: owner
+    ) else { return false }
+    battery = reading
+    recordLastKnown()
+    return true
+  }
+
   private func rereadBatterySoon() {
     batteryTimer?.cancel()
+    let generation = connectionGeneration
+    let owner = activeDeviceID
     let work = DispatchWorkItem { [weak self] in
       MainActor.assumeIsolated {
-        guard let self, self.isConnected else { return }
+        guard let self,
+              self.isConnected,
+              self.connectionGeneration == generation,
+              self.activeDeviceID == owner
+        else { return }
         Task {
-          if let p = try? await self.query(0x0106), let b = decodeBattery(p, status: true) {
-            self.battery = b
-            self.recordLastKnown()
+          if let p = try? await self.query(0x0106),
+             let b = decodeBattery(p, status: true)
+          {
+            self.applyDelayedBattery(b, generation: generation, owner: owner)
           }
         }
       }

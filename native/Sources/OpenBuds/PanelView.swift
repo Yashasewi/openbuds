@@ -725,7 +725,7 @@ struct HomePage: View {
       if !levels.isEmpty { parts.append(levels.joined(separator: " · ")) }
     }
     if !session.isDuplicateName(candidate),
-       let matched = audio.buds(named: candidate.name),
+       let matched = audio.buds(named: candidate.name, allowFallback: false),
        audio.current == matched
     {
       parts.append("Audio")
@@ -1050,7 +1050,7 @@ struct DevicePickerCard: View {
         VStack(spacing: 6) {
           ForEach(session.availableDevices) { device in
             let duplicate = session.isDuplicateName(device)
-            let isAudio = !duplicate && audio.buds(named: device.name).map { audio.current == $0 } ?? false
+            let isAudio = !duplicate && audio.buds(named: device.name, allowFallback: false).map { audio.current == $0 } ?? false
             DevicePickerRow(
               device: device,
               snapshot: session.lastKnown(for: device.id),
@@ -1192,7 +1192,8 @@ struct VolumeSection: View {
   var body: some View {
     let connectedName: String? = if case .connected(let n) = session.connection { n } else { nil }
     let targetName = session.activeBluetoothName ?? connectedName
-    if let buds = audio.buds(named: targetName) {
+    let allowFallback = session.availableDevices.count <= 1
+    if !session.isActiveNameDuplicate, let buds = audio.buds(named: targetName, allowFallback: allowFallback) {
       PanelSection {
         Group {
           if audio.current == buds, let volume = audio.volume {
