@@ -135,7 +135,6 @@ struct ProfileTests {
     #expect(BudsSession.issue(for: GATTError.notifyFailed(nil)) == .retrying)
     #expect(BudsSession.issue(for: GATTError.notSent(12)) == .retrying)
     #expect(BudsSession.issue(for: GATTError.missing([])) == .generic)
-    #expect(BudsSession.issue(for: GATTError.ambiguous(2)) == .generic)
     #expect(BudsSession.issue(for: BudsError.disconnected) == .generic)
     session.clearError()
     #expect(session.lastError == nil)
@@ -173,12 +172,145 @@ struct ProfileTests {
   @Test func audioOutputMatching() {
     // Exact name match wins even when another OnePlus Buds output comes first.
     #expect(matchBudsOutput(["OnePlus Buds Pro", "OnePlus Buds 3"], named: "OnePlus Buds 3", name: { $0 }) == "OnePlus Buds 3")
-    // Unambiguous single fallback matches when the exact name is unavailable.
+    // Multiple outputs sharing the exact same name return nil rather than controlling the wrong pair.
+    #expect(matchBudsOutput(["OnePlus Buds 4", "OnePlus Buds 4"], named: "OnePlus Buds 4", name: { $0 }) == nil)
+    #expect(matchBudsOutput(["OnePlus Buds 4", "OnePlus Buds 4"], named: "OnePlus Buds 4", allowFallback: false, name: { $0 }) == nil)
+    // Unambiguous single fallback matches when the exact name is unavailable (single-device mode).
     #expect(matchBudsOutput(["MacBook Speakers", "OnePlus Buds 4"], named: "Renamed Buds", name: { $0 }) == "OnePlus Buds 4")
+    // Multi-device Audio markers disable substring fallback so a renamed pair cannot inherit another pair's output.
+    #expect(matchBudsOutput(["MacBook Speakers", "OnePlus Buds 4"], named: "Travel", allowFallback: false, name: { $0 }) == nil)
+    #expect(matchBudsOutput(["MacBook Speakers", "OnePlus Buds 4"], named: "OnePlus Buds 4", allowFallback: false, name: { $0 }) == "OnePlus Buds 4")
     // Multiple substring fallbacks with no exact match return nil rather than picking the wrong pair.
     #expect(matchBudsOutput(["OnePlus Buds Pro", "OnePlus Buds 3"], named: "OnePlus Buds 4", name: { $0 }) == nil)
     #expect(matchBudsOutput(["OnePlus Buds Pro", "OnePlus Buds 3"], named: nil, name: { $0 }) == nil)
     #expect(matchBudsOutput(["MacBook Speakers"], named: "OnePlus Buds 4", name: { $0 }) == nil)
+  }
+
+  @Test @MainActor func powerWaiterQueueResumesAllConcurrentWaiters() async throws {
+    let queue = PowerWaiterQueue()
+    let first = Task { try await queue.wait(timeout: 2) }
+    let second = Task { try await queue.wait(timeout: 2) }
+    await Task.yield()
+    #expect(queue.count == 2)
+    queue.resolveAll(.success(()))
+    try await first.value
+    try await second.value
+    #expect(queue.count == 0)
+
+    // Failure resolves every waiting caller without orphaning any continuation.
+    let failA = Task { try await queue.wait(timeout: 2) }
+    let failB = Task { try await queue.wait(timeout: 2) }
+    await Task.yield()
+    queue.resolveAll(.failure(GATTError.poweredOff))
+    var errors = 0
+    do { try await failA.value } catch GATTError.poweredOff { errors += 1 }
+    do { try await failB.value } catch GATTError.poweredOff { errors += 1 }
+    #expect(errors == 2)
+
+    // An earlier short timeout only fails its own waiter; a later waiter still succeeds on power-on.
+    let shortWait = Task { try await queue.wait(timeout: 0.04) }
+    let longWait = Task { try await queue.wait(timeout: 2) }
+    var timedOut = false
+    do { try await shortWait.value } catch GATTError.timedOut("Bluetooth") { timedOut = true }
+    #expect(timedOut)
+    #expect(queue.count == 1)
+    queue.resolveAll(.success(()))
+    try await longWait.value
+    #expect(queue.count == 0)
+  }
+
+  @Test @MainActor func deviceSwitchSupersedesGenerationAndDropsStaleBattery() {
+    let key = "openbuds.preferredDeviceID"
+    let previous = UserDefaults.standard.object(forKey: key)
+    defer {
+      if let previous { UserDefaults.standard.set(previous, forKey: key) }
+      else { UserDefaults.standard.removeObject(forKey: key) }
+    }
+
+    let session = BudsSession()
+    let idA = UUID(uuidString: "11111111-1111-1111-1111-11111111A3F2")!
+    let idB = UUID(uuidString: "22222222-2222-2222-2222-222222227C19")!
+
+    let first = session.beginDeviceSwitch(to: idA)
+    #expect(session.preferredDeviceID == idA)
+    #expect(session.switchingDevice)
+    let second = session.beginDeviceSwitch(to: idB)
+    #expect(second.generation > first.generation)
+    #expect(second.switchToken > first.switchToken)
+    #expect(session.preferredDeviceID == idB)
+    #expect(session.switchingDevice)
+
+    // An older switch finishing does not clear ownership held by a newer switch.
+    session.finishDeviceSwitch(token: first.switchToken)
+    #expect(session.switchingDevice)
+
+    // A mid-switch disconnect bumps connectionGeneration without advancing switchToken;
+    // the active switch must still clear switchingDevice on exit instead of leaving it stuck.
+    let droppedGen = session.advanceConnectionGeneration()
+    #expect(droppedGen > second.generation)
+    session.finishDeviceSwitch(token: second.switchToken)
+    #expect(!session.switchingDevice)
+
+    // Explicit disconnect clears switchingDevice and invalidates earlier tokens.
+    let third = session.beginDeviceSwitch(to: idA)
+    #expect(session.switchingDevice)
+    session.disconnect()
+    #expect(!session.switchingDevice)
+    let fourth = session.beginDeviceSwitch(to: idB)
+    #expect(session.switchingDevice)
+    session.finishDeviceSwitch(token: third.switchToken)
+    #expect(session.switchingDevice)
+    session.finishDeviceSwitch(token: fourth.switchToken)
+    #expect(!session.switchingDevice)
+
+    // Delayed battery guard accepts only matching connected generation + owner.
+    #expect(BudsSession.shouldApplyDelayedBattery(isConnected: true, currentGeneration: second.generation, expectedGeneration: second.generation, activeDeviceID: idB, expectedOwner: idB))
+    #expect(!BudsSession.shouldApplyDelayedBattery(isConnected: true, currentGeneration: second.generation, expectedGeneration: first.generation, activeDeviceID: idB, expectedOwner: idB))
+    #expect(!BudsSession.shouldApplyDelayedBattery(isConnected: true, currentGeneration: second.generation, expectedGeneration: second.generation, activeDeviceID: idB, expectedOwner: idA))
+    #expect(!BudsSession.shouldApplyDelayedBattery(isConnected: false, currentGeneration: second.generation, expectedGeneration: second.generation, activeDeviceID: idB, expectedOwner: idB))
+    #expect(!session.applyDelayedBattery([.left: BatteryLevel(percent: 42)], generation: first.generation, owner: idA))
+    #expect(session.battery.isEmpty)
+  }
+
+  @Test func multiDeviceSelectionAndDisambiguation() {
+    let idA = UUID(uuidString: "11111111-1111-1111-1111-11111111A3F2")!
+    let idB = UUID(uuidString: "22222222-2222-2222-2222-222222227C19")!
+    let buds4 = ConnectedBudsDevice(id: idA, name: "OnePlus Buds 4")
+    let buds3 = ConnectedBudsDevice(id: idB, name: "OnePlus Buds 3")
+    let buds4Second = ConnectedBudsDevice(id: idB, name: "oneplus buds 4")
+
+    #expect(buds4.shortTag == "#A3F2")
+    #expect(buds4Second.shortTag == "#7C19")
+
+    // Zero devices -> none.
+    #expect(resolveBudsSelection(available: [], explicitID: nil, preferredID: idA) == .none)
+    // Single device -> always auto-connects even if preferred differs.
+    #expect(resolveBudsSelection(available: [buds4], explicitID: nil, preferredID: idB) == .connect(buds4))
+    // Multiple devices with no preferred match -> ask the user to choose.
+    #expect(resolveBudsSelection(available: [buds4, buds3], explicitID: nil, preferredID: nil) == .choose([buds4, buds3]))
+    // Multiple devices with a remembered preferred pair -> auto-connects to preferred.
+    #expect(resolveBudsSelection(available: [buds4, buds3], explicitID: nil, preferredID: idB) == .connect(buds3))
+    // Explicit selection overrides remembered preferred pair.
+    #expect(resolveBudsSelection(available: [buds4, buds3], explicitID: idA, preferredID: idB) == .connect(buds4))
+
+    // Duplicate Bluetooth name detection is case-insensitive.
+    #expect(!hasDuplicateBudsName([buds4, buds3], for: buds4))
+    #expect(!hasDuplicateBudsName([buds4, buds3], for: buds3))
+    #expect(hasDuplicateBudsName([buds4, buds4Second], for: buds4))
+    #expect(hasDuplicateBudsName([buds4, buds4Second], for: buds4Second))
+  }
+
+  @Test func wearingSummaryDescriptions() {
+    let inEar = WearState(raw: 3)   // out of case (bit 0) + in ear (bit 1)
+    let inCase = WearState(raw: 0)  // in case (bit 0 == 0)
+    let outOfEar = WearState(raw: 1)
+
+    #expect(summarizeWearing([.left: inEar, .right: inEar]) == "In both ears")
+    #expect(summarizeWearing([.left: inEar, .right: inCase]) == "Left in ear")
+    #expect(summarizeWearing([.left: outOfEar, .right: inEar]) == "Right in ear")
+    #expect(summarizeWearing([.left: inCase, .right: inCase]) == "In the case")
+    #expect(summarizeWearing([.left: outOfEar, .right: outOfEar]) == nil)
+    #expect(summarizeWearing([:]) == nil)
   }
 
   /// The same table as ModelProfile in app/src/lib/protocol.ts, through app/tests/fixtures/profiles.json.
