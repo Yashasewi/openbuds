@@ -231,18 +231,44 @@ struct ProfileTests {
     let idA = UUID(uuidString: "11111111-1111-1111-1111-11111111A3F2")!
     let idB = UUID(uuidString: "22222222-2222-2222-2222-222222227C19")!
 
-    let gen1 = session.beginDeviceSwitch(to: idA)
+    let first = session.beginDeviceSwitch(to: idA)
     #expect(session.preferredDeviceID == idA)
-    let gen2 = session.beginDeviceSwitch(to: idB)
-    #expect(gen2 > gen1)
+    #expect(session.switchingDevice)
+    let second = session.beginDeviceSwitch(to: idB)
+    #expect(second.generation > first.generation)
+    #expect(second.switchToken > first.switchToken)
     #expect(session.preferredDeviceID == idB)
+    #expect(session.switchingDevice)
+
+    // An older switch finishing does not clear ownership held by a newer switch.
+    session.finishDeviceSwitch(token: first.switchToken)
+    #expect(session.switchingDevice)
+
+    // A mid-switch disconnect bumps connectionGeneration without advancing switchToken;
+    // the active switch must still clear switchingDevice on exit instead of leaving it stuck.
+    let droppedGen = session.advanceConnectionGeneration()
+    #expect(droppedGen > second.generation)
+    session.finishDeviceSwitch(token: second.switchToken)
+    #expect(!session.switchingDevice)
+
+    // Explicit disconnect clears switchingDevice and invalidates earlier tokens.
+    let third = session.beginDeviceSwitch(to: idA)
+    #expect(session.switchingDevice)
+    session.disconnect()
+    #expect(!session.switchingDevice)
+    let fourth = session.beginDeviceSwitch(to: idB)
+    #expect(session.switchingDevice)
+    session.finishDeviceSwitch(token: third.switchToken)
+    #expect(session.switchingDevice)
+    session.finishDeviceSwitch(token: fourth.switchToken)
+    #expect(!session.switchingDevice)
 
     // Delayed battery guard accepts only matching connected generation + owner.
-    #expect(BudsSession.shouldApplyDelayedBattery(isConnected: true, currentGeneration: gen2, expectedGeneration: gen2, activeDeviceID: idB, expectedOwner: idB))
-    #expect(!BudsSession.shouldApplyDelayedBattery(isConnected: true, currentGeneration: gen2, expectedGeneration: gen1, activeDeviceID: idB, expectedOwner: idB))
-    #expect(!BudsSession.shouldApplyDelayedBattery(isConnected: true, currentGeneration: gen2, expectedGeneration: gen2, activeDeviceID: idB, expectedOwner: idA))
-    #expect(!BudsSession.shouldApplyDelayedBattery(isConnected: false, currentGeneration: gen2, expectedGeneration: gen2, activeDeviceID: idB, expectedOwner: idB))
-    #expect(!session.applyDelayedBattery([.left: BatteryLevel(percent: 42)], generation: gen1, owner: idA))
+    #expect(BudsSession.shouldApplyDelayedBattery(isConnected: true, currentGeneration: second.generation, expectedGeneration: second.generation, activeDeviceID: idB, expectedOwner: idB))
+    #expect(!BudsSession.shouldApplyDelayedBattery(isConnected: true, currentGeneration: second.generation, expectedGeneration: first.generation, activeDeviceID: idB, expectedOwner: idB))
+    #expect(!BudsSession.shouldApplyDelayedBattery(isConnected: true, currentGeneration: second.generation, expectedGeneration: second.generation, activeDeviceID: idB, expectedOwner: idA))
+    #expect(!BudsSession.shouldApplyDelayedBattery(isConnected: false, currentGeneration: second.generation, expectedGeneration: second.generation, activeDeviceID: idB, expectedOwner: idB))
+    #expect(!session.applyDelayedBattery([.left: BatteryLevel(percent: 42)], generation: first.generation, owner: idA))
     #expect(session.battery.isEmpty)
   }
 

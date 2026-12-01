@@ -733,10 +733,14 @@ struct HomePage: View {
     return parts.joined(separator: " — ")
   }
 
+  private var isSelecting: Bool {
+    if case .selecting = session.connection { true } else { false }
+  }
+
   private var header: some View {
     HStack(spacing: 6) {
       VStack(alignment: .leading, spacing: 1) {
-        if session.isConnected, session.availableDevices.count > 1 {
+        if session.availableDevices.count > 1, !isSelecting {
           Menu {
             ForEach(session.availableDevices) { candidate in
               Button {

@@ -186,6 +186,7 @@ public final class BudsSession {
   @ObservationIgnored private var userDisconnected = false
   @ObservationIgnored private var connecting = false
   @ObservationIgnored private var connectionGeneration = 0
+  @ObservationIgnored private var switchToken = 0
   @ObservationIgnored private var batteryTimer: DispatchWorkItem?
   @ObservationIgnored private var retryTimer: DispatchWorkItem?
   @ObservationIgnored private var subscribed: [UInt8] = []
@@ -319,28 +320,31 @@ public final class BudsSession {
   /// Connects directly to a specific connected peripheral UUID, cleanly switching if another pair is active.
   public func selectDevice(_ id: UUID) async {
     if isConnected, activeDeviceID == id { return }
-    let generation = beginDeviceSwitch(to: id)
-    defer {
-      if connectionGeneration == generation {
-        switchingDevice = false
-      }
-    }
+    let (generation, token) = beginDeviceSwitch(to: id)
+    defer { finishDeviceSwitch(token: token) }
     await attempt(retrying: false, explicitID: id, userInitiated: true, supersedingGeneration: generation)
+  }
+
+  @discardableResult
+  func advanceConnectionGeneration() -> Int {
+    connectionGeneration += 1
+    return connectionGeneration
   }
 
   /// Supersedes any in-flight connect, `refresh()`, `subscribeEvents()`, or delayed battery read
   /// and tears down an active session so the replacement attempt can take ownership immediately.
   @discardableResult
-  func beginDeviceSwitch(to id: UUID) -> Int {
+  func beginDeviceSwitch(to id: UUID) -> (generation: Int, switchToken: Int) {
     setPreferredDevice(id)
     userDisconnected = false
     pausedByUser = false
     retryTimer?.cancel()
     let hadSession = isConnected || connecting
-    connectionGeneration += 1
-    let generation = connectionGeneration
+    let generation = advanceConnectionGeneration()
+    switchToken += 1
+    let token = switchToken
+    switchingDevice = true
     if hadSession {
-      switchingDevice = true
       recordLastKnown()
       batteryTimer?.cancel()
       failPending()
@@ -352,7 +356,13 @@ public final class BudsSession {
       connection = .searching
       connecting = false
     }
-    return generation
+    return (generation, token)
+  }
+
+  func finishDeviceSwitch(token: Int) {
+    if switchToken == token {
+      switchingDevice = false
+    }
   }
 
   /// Refreshes the list of currently connected earbuds without interrupting an active connection.
@@ -460,8 +470,7 @@ public final class BudsSession {
       generation = supersedingGeneration
     } else {
       guard !isConnected, !connecting, !userDisconnected else { return }
-      connectionGeneration += 1
-      generation = connectionGeneration
+      generation = advanceConnectionGeneration()
     }
     retryTimer?.cancel()
     refreshPairedState()
@@ -620,7 +629,8 @@ public final class BudsSession {
 
   public func disconnect() {
     recordLastKnown()
-    connectionGeneration += 1
+    _ = advanceConnectionGeneration()
+    switchToken += 1
     userDisconnected = true
     pausedByUser = true
     switchingDevice = false
@@ -635,7 +645,7 @@ public final class BudsSession {
   private func closed(reason: String) {
     guard isConnected || connecting else { return }
     recordLastKnown()
-    connectionGeneration += 1
+    _ = advanceConnectionGeneration()
     connecting = false
     batteryTimer?.cancel()
     failPending()
